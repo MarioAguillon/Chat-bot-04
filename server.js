@@ -1,13 +1,11 @@
-// server.js (Versión COMPLETA y CORREGIDA con limpieza de archivos)
+// server.js (Versión FINAL: Usa ID_LIBRO y ID_DESTINATARIO de dos tablas)
 import express from 'express';
 import { Pool } from 'pg'; 
 import dotenv from 'dotenv';
-// Importamos funciones avanzadas
 import { sendEmailWithAttachment } from './mailer.js'; 
-// ✅ Importamos la función de creación del PDF Y la función de limpieza
 import { createEncryptedPDFWithData, deleteFile } from './pdf_creator.js'; 
 
-dotenv.config(); // Carga las variables del archivo .env
+dotenv.config();
 
 const app = express();
 const port = 3000;
@@ -26,7 +24,6 @@ const pool = new Pool({
     port: process.env.PG_PORT || 5432, 
 });
 
-// Verificación de conexión
 pool.query('SELECT NOW()')
     .then(() => console.log('✅ [CONEXIÓN] Conexión exitosa a PostgreSQL.'))
     .catch(err => {
@@ -36,63 +33,78 @@ pool.query('SELECT NOW()')
 
 
 // -------------------------------------------------------------------
-// 🔐 RUTA ÚNICA: CREAR PDF ENCRIPTADO Y ENVIAR (GET)
+// 🔐 RUTA FINAL: CREAR PDF ENCRIPTADO Y ENVIAR
+// Recibe dos IDs: ID del Libro y ID del Destinatario
 // -------------------------------------------------------------------
-app.get('/pdf/generar/:id', async (req, res) => {
-    const libroId = req.params.id; 
-    
-    // 💡 CORREO FIJO: REEMPLAZA ESTA DIRECCIÓN
-    const destinatarios = "malaver6@gmail.com"; 
-    
-    // 🔑 Contraseña Fija (se puede cambiar por algo dinámico si se requiere)
-    const password = "secreto1234"; 
-    
+app.get('/pdf/generar/:libroId/:destinatarioId', async (req, res) => {
+    // Capturamos los dos IDs de la URL
+    const libroId = req.params.libroId; 
+    const destinatarioId = req.params.destinatarioId; 
+
+    let destinatarios = ""; 
+    let password = ""; 
     let libroData = {};
-    let pdfPath = null; // Inicializamos para poder usarlo en el bloque finally
+    let pdfPath = null; 
 
     try {
-        // --- 1. CONSULTAR LA BASE DE DATOS (Lectura del libro) ---
-        const result = await pool.query('SELECT titulo, autor, anio_publicacion FROM libros WHERE id = $1', [libroId]);
+        // --- 1. CONSULTAR DATOS DEL LIBRO (Tabla libros) ---
+        const libroResult = await pool.query(
+            'SELECT titulo, autor, anio_publicacion FROM libros WHERE id = $1', 
+            [libroId]
+        );
 
-        if (result.rows.length === 0) {
-            return res.status(404).send({ error: `Libro con ID ${libroId} no encontrado en la base de datos.` });
+        if (libroResult.rows.length === 0) {
+            return res.status(404).send({ error: `Libro con ID ${libroId} no encontrado.` });
+        }
+        libroData = libroResult.rows[0];
+        
+        // --- 2. CONSULTAR DATOS DEL DESTINATARIO (Tabla destinatarios) ---
+        const destResult = await pool.query(
+            'SELECT correo, cedula, nombre FROM destinatarios WHERE id = $1',
+            [destinatarioId]
+        );
+
+        if (destResult.rows.length === 0) {
+            return res.status(404).send({ error: `Destinatario con ID ${destinatarioId} no encontrado.` });
         }
         
-        libroData = result.rows[0]; 
+        const destData = destResult.rows[0];
+        
+        // 🚨 ASIGNACIÓN DE VARIABLES: CORREO y CÉDULA
+        destinatarios = destData.correo; // Correo donde se enviará el reporte
+        password = destData.cedula;      // Cédula usada como contraseña para encriptar
+        const nombreDestinatario = destData.nombre;
 
-        // 2. Crear el PDF encriptado
+        // 3. Crear el PDF encriptado (con la cédula del destinatario)
         pdfPath = await createEncryptedPDFWithData(libroId, password, libroData); 
 
-        // 3. Enviar el correo con el PDF adjunto
+        // 4. Enviar el correo con el PDF adjunto
         await sendEmailWithAttachment(
             destinatarios, 
             `Reporte Encriptado Libro #${libroId}: ${libroData.titulo}`,
-            `Adjunto encontrarás el reporte del libro #${libroId} del autor ${libroData.autor} (${libroData.anio_publicacion}). 
+            `Estimado ${nombreDestinatario},\n\nAdjunto encontrarás el reporte del libro #${libroId}: ${libroData.titulo}.
             
-            IMPORTANTE: La contraseña para abrir el PDF es: ${password}`,
+            IMPORTANTE: La contraseña para abrir el PDF es tu Cédula: ${password}`,
             pdfPath
         );
 
-        // ✅ 4. LIMPIAR: Eliminar el archivo PDF temporal del servidor
-        // Lo hacemos justo después de enviarlo para no desperdiciar espacio.
+        // 5. LIMPIAR: Eliminar el archivo PDF temporal
         deleteFile(pdfPath); 
-        pdfPath = null; // Limpiamos la referencia
+        pdfPath = null; 
 
         res.status(200).send({
-            mensaje: `PDF encriptado creado y enviado con éxito a ${destinatarios}`,
-            datos_enviados: libroData,
-            contraseña: password
+            mensaje: `PDF enviado con éxito al destinatario #${destinatarioId} (${destinatarios})`,
+            libro: libroData.titulo,
+            contraseña_usada: password
         });
 
     } catch (error) {
-        console.error('🔴 [GET /pdf/generar/:id] Error en la operación:', error.message);
+        console.error('🔴 [GET /pdf/generar] Error en la operación:', error.message);
         
-        // Si el error ocurrió DESPUÉS de crear el PDF pero ANTES o DURANTE el envío, borramos el archivo.
         if (pdfPath) {
-            console.log('⚠️ Intentando limpiar archivo temporal debido a un error...');
+            console.log('⚠️ Limpiando archivo temporal debido a un error...');
             deleteFile(pdfPath);
         }
-        
         res.status(500).send({ error: `Error en el servidor: ${error.message}` });
     }
 });
@@ -100,13 +112,13 @@ app.get('/pdf/generar/:id', async (req, res) => {
 
 // ⚠️ Manejo de rutas no definidas
 app.use((req, res) => {
-    res.status(404).send("Ruta no encontrada. La única ruta activa es /pdf/generar/:id");
+    res.status(404).send("Ruta no encontrada. La única ruta activa es /pdf/generar/:libroId/:destinatarioId");
 });
 
 
 // --- 🚀 Iniciar el servidor ---
 app.listen(port, () => {
-    console.log(`\n🚀 Servidor Express (Conexión DB, Solo PDF) escuchando en http://localhost:${port}`);
-    console.log('\n--- Única Ruta Activa ---');
-    console.log(`Para ejecutar, ve a: http://localhost:3000/pdf/generar/ID_DEL_LIBRO`);
+    console.log(`\n🚀 Servidor Express escuchando en http://localhost:${port}`);
+    console.log('\n--- Nueva Ruta Activa ---');
+    console.log(`Para ejecutar, ve a: http://localhost:3000/pdf/generar/ID_LIBRO/ID_DESTINATARIO`);
 });
